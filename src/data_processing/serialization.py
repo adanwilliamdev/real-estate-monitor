@@ -32,3 +32,22 @@ def df_to_records(df: pd.DataFrame) -> List[Dict]:
             clean[key] = value
         out.append(clean)
     return out
+
+
+def csv_safe(value):
+    """Evita injeção de fórmula ao abrir CSV no Excel/Sheets: células de texto que
+    começam com = + - @ (ou tab/CR) recebem um apóstrofo na frente."""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+def df_to_safe_csv(df: pd.DataFrame) -> bytes:
+    """CSV para o público brasileiro (`;` e vírgula decimal, UTF-8 com BOM p/ Excel)."""
+    # Qualquer coluna não numérica (object, `string`, `str` do pandas 3, category...).
+    # Checar `dtype == object` deixaria texto de dtype `str` sem proteção.
+    safe = df.apply(
+        lambda col: col if pd.api.types.is_numeric_dtype(col) or pd.api.types.is_bool_dtype(col)
+        else col.map(csv_safe)
+    )
+    return safe.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig")
