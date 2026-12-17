@@ -12,6 +12,7 @@ Selenium é uma dependência pesada (exige Chrome/driver instalado) e por
 isso é totalmente opcional aqui: só é importado se `use_selenium=True` for
 passado explicitamente e o pacote estiver disponível.
 """
+import json
 import random
 import re
 import time
@@ -23,6 +24,96 @@ from bs4 import BeautifulSoup
 
 from config.settings import settings
 from src.logging_setup import logger
+
+
+_LISTING_TYPES = {
+    "apartment", "house", "singlefamilyresidence", "residence", "accommodation",
+    "realestatelisting", "product", "place", "condominium",
+}
+
+
+def _walk_jsonld(node):
+    """Gera todos os dicts de um JSON-LD (inclusive dentro de @graph/itemListElement)."""
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from _walk_jsonld(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _walk_jsonld(item)
+
+
+def _num(value) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        value = value.get("value", value.get("price"))
+    try:
+        if isinstance(value, (int, float)):
+            return float(value)
+        text = re.sub(r"[^\d,.]", "", str(value))
+        if "," in text and "." in text:
+            text = text.replace(".", "").replace(",", ".")
+        elif "," in text:
+            text = text.replace(",", ".")
+        return float(text) if text else None
+    except ValueError:
+        return None
+
+
+def extract_jsonld_listings(html: str) -> List[Dict]:
+    """Extrai anúncios de blocos `<script type="application/ld+json">` (schema.org).
+
+    Mais estável que seletores CSS: portais mantêm o JSON-LD por causa de SEO.
+    Só devolve registros com preço > 0. Nunca levanta exceção por conteúdo inválido.
+    """
+    listings: List[Dict] = []
+    seen = set()
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:  # noqa: BLE001
+        return listings
+
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(tag.string or tag.get_text() or "")
+        except (ValueError, TypeError):
+            continue
+        for node in _walk_jsonld(data):
+            raw_type = node.get("@type")
+            types = {str(t).lower() for t in (raw_type if isinstance(raw_type, list) else [raw_type]) if t}
+            if not types & _LISTING_TYPES:
+                continue
+            offers = node.get("offers") if isinstance(node.get("offers"), (dict, list)) else None
+            offer = offers[0] if isinstance(offers, list) and offers else offers
+            price = _num((offer or {}).get("price")) if isinstance(offer, dict) else _num(node.get("price"))
+            if not price or price <= 0:
+                continue
+            addr = node.get("address")
+            street = hood = city = None
+            if isinstance(addr, dict):
+                street = addr.get("streetAddress")
+                city = addr.get("addressLocality")
+                hood = addr.get("addressRegion") if addr.get("addressRegion") and len(str(addr.get("addressRegion"))) > 2 else None
+            elif isinstance(addr, str):
+                street = addr
+            url = node.get("url") or (offer.get("url") if isinstance(offer, dict) else None)
+            record = {
+                "price": price,
+                "area": _num(node.get("floorSize")),
+                "rooms": _num(node.get("numberOfBedrooms") or node.get("numberOfRooms")),
+                "bathrooms": _num(node.get("numberOfBathroomsTotal") or node.get("numberOfBathrooms")),
+                "address": street or node.get("name"),
+                "neighborhood": hood,
+                "city": city,
+                "url": url,
+            }
+            ident = url or (record["address"], record["area"], price)
+            if ident in seen:
+                continue
+            seen.add(ident)
+            listings.append(record)
+    return listings
 
 
 class RealEstateScraper:
@@ -60,20 +151,21 @@ class RealEstateScraper:
                 response.raise_for_status()
                 soup = BeautifulSoup(response.content, "html.parser")
 
-                cards = soup.find_all("div", class_="card")
-                if not cards:
+                # 1) JSON-LD (schema.org): mais estável que classes CSS
+                found = extract_jsonld_listings(response.text)
+                # 2) Fallback: seletores CSS (podem quebrar quando o site muda o layout)
+                if not found:
+                    cards = soup.find_all("div", class_="card")
+                    found = [x for x in (self._extract_listing_info(c) for c in cards) if x]
+                if not found:
                     logger.warning(
-                        f"Nenhum card encontrado na página {page} (layout do site "
+                        f"Nenhum anúncio encontrado na página {page} (layout do site "
                         "pode ter mudado ou a requisição foi bloqueada)"
                     )
                     break
 
-                for card in cards:
-                    listing = self._extract_listing_info(card)
-                    if listing:
-                        listings.append(listing)
-
-                logger.info(f"Página {page}: {len(cards)} cards encontrados")
+                listings.extend(found)
+                logger.info(f"Página {page}: {len(found)} anúncios encontrados")
                 time.sleep(random.uniform(1, 3))
 
             except requests.RequestException as exc:
@@ -85,7 +177,7 @@ class RealEstateScraper:
 
         df = pd.DataFrame(listings)
         if not df.empty:
-            df["scraped_at"] = pd.Timestamp.utcnow()
+            df["scraped_at"] = pd.Timestamp.now(tz="UTC").tz_localize(None)
             df["source"] = "zapimoveis"
         else:
             logger.warning(
