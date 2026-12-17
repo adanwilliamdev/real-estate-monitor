@@ -7,24 +7,65 @@ e frágil neste ambiente); esses orquestradores continuam disponíveis como
 camada opcional em `prefect_flows.py` para quem quiser agendar execuções.
 """
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 
 from src.alerts.alert_engine import AlertEngine
+from src.alerts.notifier import Notifier
 from src.data_ingestion.demo_data import (
     display_name_for,
     evolve_synthetic_listings,
     generate_synthetic_listings,
 )
+from src.data_ingestion.file_import import load_listings_file
 from src.data_ingestion.scraper import RealEstateScraper
 from src.data_processing.analytics import RealEstateAnalytics
 from src.data_processing.cleaner import DataCleaner
-from src.data_processing.lifecycle import LifecycleDiff, diff_listings
+from src.data_processing.lifecycle import LifecycleDiff, diff_listings, listing_key
 from src.data_processing.opportunities import OpportunityFinder
 from src.data_processing.serialization import df_to_records
+from src.data_processing.tracking import market_velocity
 from src.data_storage.database import DatabaseManager
 from src.logging_setup import logger
+
+SYNTHETIC_SOURCE = "demo_generator"
+from src.utils.time import utcnow
+
+
+def _collect(
+    city: str,
+    source: str = "demo",
+    n_listings: int = 300,
+    previous: Optional[pd.DataFrame] = None,
+    file_path: Optional[str] = None,
+) -> Tuple[pd.DataFrame, str]:
+    """Coleta e informa **de onde os dados realmente vieram**.
+
+    Retorna `(df, source_used)` com `source_used` em: "file", "live", "demo" ou
+    "demo-fallback" (pediu-se `live`, a coleta falhou e entraram dados sintéticos).
+    """
+    if source == "file":
+        if not file_path:
+            raise ValueError("source='file' exige file_path (CSV/JSON).")
+        df, _report = load_listings_file(file_path, default_city=display_name_for(city))
+        return df, "file"
+
+    fell_back = False
+    if source == "live":
+        logger.info(f"Tentando scraping ao vivo para {city}")
+        scraper = RealEstateScraper()
+        df = scraper.scrape_zapimoveis(city)
+        scraper.close()
+        if not df.empty:
+            return df, "live"
+        logger.warning("Scraping ao vivo falhou ou não retornou dados; usando dados demo")
+        fell_back = True
+
+    used = "demo-fallback" if fell_back else "demo"
+    if previous is not None and not previous.empty:
+        return evolve_synthetic_listings(previous, city, n_listings=n_listings), used
+    return generate_synthetic_listings(city, n_listings=n_listings), used
 
 
 def collect_properties(
@@ -32,6 +73,7 @@ def collect_properties(
     source: str = "demo",
     n_listings: int = 300,
     previous: Optional[pd.DataFrame] = None,
+    file_path: Optional[str] = None,
 ) -> pd.DataFrame:
     """Coleta anúncios da fonte escolhida.
 
@@ -40,20 +82,27 @@ def collect_properties(
                    a partir dele (vendidos, novos e reduções de preço) em vez
                    de ser regerado do zero; ver `evolve_synthetic_listings`.
     source="live": tenta raspar o site real; se não retornar nada, cai
-                   automaticamente para dados sintéticos.
+                   automaticamente para dados sintéticos (use `_collect` ou o
+                   campo `source_used` do resultado do pipeline para saber).
+    source="file": importa um CSV/JSON seu com anúncios reais (`file_path`).
     """
-    if source == "live":
-        logger.info(f"Tentando scraping ao vivo para {city}")
-        scraper = RealEstateScraper()
-        df = scraper.scrape_zapimoveis(city)
-        scraper.close()
-        if not df.empty:
-            return df
-        logger.warning("Scraping ao vivo falhou ou não retornou dados; usando dados demo")
+    df, _ = _collect(city, source, n_listings, previous, file_path)
+    return df
 
-    if previous is not None and not previous.empty:
-        return evolve_synthetic_listings(previous, city, n_listings=n_listings)
-    return generate_synthetic_listings(city, n_listings=n_listings)
+
+def _tracking_frame(raw: pd.DataFrame, clean: pd.DataFrame) -> pd.DataFrame:
+    """Quadro para o histórico por anúncio: campos limpos (cidade, bairro) com o
+    **preço bruto coletado**. A limpeza faz clipping de preço por quantil do lote,
+    o que criaria "mudanças de preço" fantasmas entre coletas."""
+    frame = clean.copy()
+    try:
+        raw_price = pd.Series(raw["price"].to_numpy(), index=listing_key(raw))
+        raw_price = raw_price[raw_price.index.notna() & ~raw_price.index.duplicated()]
+        mapped = listing_key(frame).map(raw_price)
+        frame["price"] = mapped.where(mapped.notna() & (mapped > 0), frame["price"])
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"Preço bruto indisponível para o histórico ({exc}); usando preço limpo")
+    return frame
 
 
 def clean_properties(df: pd.DataFrame) -> pd.DataFrame:
@@ -83,7 +132,7 @@ def analyze_data(db: DatabaseManager) -> Dict:
     return {
         "statistics": stats,
         "neighborhood_stats": neighborhood_stats.reset_index().to_dict(orient="records"),
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": utcnow().isoformat(),
     }
 
 
@@ -96,7 +145,7 @@ def generate_report(
     report_lines = [
         "📊 Relatório de Mercado Imobiliário",
         "=" * 34,
-        f"Data: {datetime.utcnow().strftime('%d/%m/%Y %H:%M')} UTC",
+        f"Data: {utcnow().strftime('%d/%m/%Y %H:%M')} UTC",
         "",
         "Métricas Gerais:",
         f"- Total de Imóveis: {stats.get('total_listings', 0)}",
@@ -143,6 +192,8 @@ def run_pipeline(
     train_model: bool = True,
     check_alerts: bool = True,
     track_events: bool = True,
+    file_path: Optional[str] = None,
+    notify: bool = True,
 ) -> Dict:
     """Executa o pipeline completo e retorna um resumo do resultado.
 
@@ -151,7 +202,12 @@ def run_pipeline(
     - compara com a coleta anterior (anúncios novos, retirados, reduções de preço);
     - grava um snapshot agregado do mercado (para séries temporais);
     - roda o `AlertEngine` (mercado, ciclo de vida, buscas salvas, oportunidades);
-    - treina o modelo de preço e ranqueia oportunidades pelo valor justo.
+    - treina o modelo de preço e ranqueia oportunidades pelo valor justo;
+    - registra o histórico por anúncio (dias no mercado, série de preço);
+    - envia um resumo dos alertas globais pelos canais configurados (`notify`).
+
+    `source` pode ser "demo", "live" ou "file" (com `file_path`). O resultado
+    traz `source_used` ("demo-fallback" quando o `live` falhou).
     """
     logger.info(f"Iniciando pipeline para '{city}' (fonte={source})")
 
@@ -164,15 +220,39 @@ def run_pipeline(
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"Não foi possível ler o lote anterior: {exc}")
 
-    df = collect_properties(city, source=source, n_listings=n_listings, previous=previous_batch)
+    df, source_used = _collect(
+        city, source=source, n_listings=n_listings, previous=previous_batch, file_path=file_path
+    )
     if df.empty:
         logger.warning("Nenhum imóvel coletado; pipeline interrompido")
         return {
             "scraped_count": 0, "saved_count": 0, "analysis": {}, "alerts": [],
             "model": {}, "listing_events": {}, "opportunities": [],
+            "source_used": source_used, "tracking": {}, "velocity": {}, "notifications": {},
         }
 
     df_clean = clean_properties(df)
+
+    cities_scope = df_clean["city"].dropna().unique().tolist() if "city" in df_clean else []
+
+    # Proteção: se o `live` falhou e já existem dados REAIS dessas cidades no
+    # banco, não os troca por dados sintéticos.
+    if source_used == "demo-fallback":
+        stored_now = db.get_listings()
+        if not stored_now.empty and "source" in stored_now:
+            in_scope = stored_now[stored_now["city"].isin(cities_scope)]
+            if (in_scope["source"] != SYNTHETIC_SOURCE).any():
+                logger.warning(
+                    "Coleta ao vivo falhou e há dados reais salvos para essas cidades; "
+                    "mantendo os dados existentes (nada foi substituído)."
+                )
+                return {
+                    "scraped_count": 0, "saved_count": 0, "analysis": {}, "alerts": [],
+                    "model": {}, "listing_events": {}, "opportunities": [],
+                    "source_used": source_used, "tracking": {}, "velocity": {},
+                    "notifications": {}, "skipped": True,
+                    "message": "Coleta ao vivo falhou; dados reais existentes foram preservados.",
+                }
 
     # Substitui só as cidades coletadas e guarda o lote anterior para o diff
     diff = LifecycleDiff()
@@ -186,6 +266,14 @@ def run_pipeline(
         if track_events:
             diff = diff_listings(previous_listings, df_clean)
     saved_count = save_properties(df_clean, db)
+
+    # Histórico por anúncio (dias no mercado, série de preço). Falha aqui não
+    # deve derrubar a coleta.
+    tracking: Dict = {}
+    try:
+        tracking = db.record_observations(_tracking_frame(df, df_clean), cities=cities_scope)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Falha ao registrar histórico por anúncio: {exc}")
 
     # Visão do mercado inteiro (todas as cidades salvas): usada pelas buscas
     # salvas e pelo treino/oportunidades.
@@ -248,6 +336,24 @@ def run_pipeline(
     report = generate_report(analysis_results, events=events, opportunities=top_opportunities)
     logger.info("\n" + report)
 
+    velocity: Dict = {}
+    try:
+        velocity = market_velocity(db.get_tracking())
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"Falha ao calcular velocidade de mercado: {exc}")
+
+    notifications: Dict = {}
+    if notify and alerts:
+        notifications = Notifier.from_settings().send(
+            alerts, title=f"Real Estate Monitor · {display_name_for(city)}"
+        )
+
+    if source_used == "demo-fallback":
+        report += (
+            "\n\n⚠ A coleta ao vivo falhou: os números acima são de DADOS SINTÉTICOS, "
+            "não do mercado real."
+        )
+
     return {
         "scraped_count": len(df),
         "saved_count": saved_count,
@@ -257,6 +363,10 @@ def run_pipeline(
         "model": model_result,
         "listing_events": events,
         "opportunities": top_opportunities,
+        "source_used": source_used,
+        "tracking": tracking,
+        "velocity": velocity,
+        "notifications": notifications,
     }
 
 
