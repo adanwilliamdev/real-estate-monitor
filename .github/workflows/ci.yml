@@ -32,3 +32,6 @@ jobs:
 
       - name: Sanity-check CLI (synthetic data, no network)
         run: python main.py scrape --source demo --n-listings 40
+
+      - name: Sanity-check CSV import (dry-run, no network)
+        run: python main.py import examples/listings_example.csv --dry-run
