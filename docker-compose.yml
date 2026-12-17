@@ -33,6 +33,32 @@ services:
       - ./logs:/app/logs
     command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000
 
+  # Monitor contínuo: roda o pipeline periodicamente e envia notificações.
+  # Suba com: docker compose --profile monitor up -d monitor
+  # Configure NOTIFY_*/TELEGRAM_*/SMTP_* no ambiente ou num .env na raiz do projeto.
+  monitor:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    profiles: ["monitor"]
+    environment:
+      DATA_SOURCE: demo
+      LOG_LEVEL: INFO
+      NOTIFY_WEBHOOK_URL: ${NOTIFY_WEBHOOK_URL:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      NOTIFY_EMAIL_TO: ${NOTIFY_EMAIL_TO:-}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    restart: unless-stopped
+    command: python main.py monitor --cities sao-paulo --interval 60
+
   # Postgres é OPCIONAL. Suba com: docker compose --profile postgres up
   # e defina DATABASE_URL apontando para este serviço no .env.
   postgres:
