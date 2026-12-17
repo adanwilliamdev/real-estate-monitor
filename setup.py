@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="real-estate-monitor",
-    version="0.2.0",
+    version="0.3.0",
     packages=find_packages(include=["src", "src.*", "config"]),
     install_requires=[
         "pandas>=2.0.0",
