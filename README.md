@@ -29,7 +29,9 @@ O projeto combina **Data Science, Machine Learning e Engenharia de Software** em
 - Pipeline de dados
 - Modelos de Machine Learning
 - Motor de oportunidades
-- Monitoramento do mercado
+- Monitoramento do mercado (histórico por anúncio, dias no mercado)
+- Notificações por webhook, Telegram e e-mail
+- Importação de dados reais (CSV/JSON)
 - Sistema de autenticação
 - Alertas personalizados
 
@@ -71,145 +73,82 @@ O projeto combina **Data Science, Machine Learning e Engenharia de Software** em
 
 ### 📡 Monitoramento
 
-- Novos anúncios
-- Anúncios retirados
-- Reduções de preço
-- Histórico entre coletas
-- Alertas automáticos
-- Alertas para buscas salvas
+O pipeline compara a coleta atual com a anterior e mantém um **histórico por anúncio**.
 
-### 👤 Usuários
-
-- Cadastro
-- Login
-- Autenticação JWT
-- Favoritos
-- Buscas salvas
-- Alertas personalizados
-
----
-
-## 🛠️ Stack
-
-| Tecnologia | Utilização |
-|---|---|
-| **Python** | Linguagem principal |
-| **FastAPI** | API REST |
-| **Pandas** | Manipulação de dados |
-| **NumPy** | Computação numérica |
-| **Scikit-learn** | Machine Learning |
-| **SQLite** | Banco para demonstração |
-| **PostgreSQL** | Banco de dados |
-| **Streamlit** | Dashboard |
-| **Plotly** | Visualizações |
-| **Docker** | Containerização |
-| **Pytest** | Testes |
-| **GitHub Actions** | CI |
-
----
-
-## 🧠 Machine Learning
-
-O alvo utilizado pelo modelo é:
-
-```text
-log(R$/m²)
-```
-
-### Features
-
-- Área
-- Quartos
-- Banheiros
-- Cidade
-- Bairro
-- Área por quarto
-- Banheiros por quarto
-
-Três candidatos competem utilizando **validação cruzada K-Fold**:
-
-| Modelo | Estratégia |
-|---|---|
-| **Baseline** | Mediana de R$/m² do bairro |
-| **Random Forest** | Ensemble baseado em árvores |
-| **Gradient Boosting** | Modelo de boosting |
-
-O modelo vencedor é definido pelo **menor MAPE**.
-
-Dessa forma, o sistema evita utilizar Machine Learning quando uma regra simples apresenta desempenho superior.
-
-### Métricas
-
-O pipeline disponibiliza:
-
-- `R²`
-- `MAPE`
-- `MAE`
-- `baseline_mape`
-- `best_ml_mape`
-- `ml_beats_baseline`
-
-Também é calculado um intervalo de aproximadamente **90% calibrado**, utilizando os erros reais fora da amostra.
-
-> **Nota:** nos dados sintéticos, o baseline costuma vencer porque o gerador define o R$/m² principalmente pelo bairro. Com dados reais, variáveis como andar, idade, vagas e localização podem permitir que o Machine Learning apresente desempenho superior.
-
----
-
-## 🎯 Motor de oportunidades
-
-O `OpportunityFinder` estima o **valor justo** de cada anúncio utilizando previsão **out-of-fold**, evitando que o modelo avalie um imóvel utilizando informações do próprio anúncio.
-
-O processo é:
-
-```text
-Preço anunciado
-       │
-       ▼
-Valor justo estimado
-       │
-       ▼
-Desconto
-       │
-       ▼
-Yield líquido
-       │
-       ▼
-Score 0–100
-       │
-       ▼
-Motivo da oportunidade
-```
-
-Descontos iguais ou superiores a **40%** recebem:
-
-```text
-needs_review
-```
-
-Isso ajuda a identificar possíveis erros de preço, inconsistências ou anúncios suspeitos.
-
----
-
-## 📡 Monitoramento
-
-O pipeline compara a coleta atual com a coleta anterior.
-
-São identificados:
+Por coleta:
 
 - 🆕 Novos anúncios
-- ❌ Anúncios retirados
+- ❌ Anúncios retirados (vendidos ou removidos)
 - 📉 Reduções de preço
 - 🔔 Alertas por tipo e cidade
 - 🔎 Novos imóveis compatíveis com buscas salvas
 
-No modo `demo`, o mercado **evolui entre execuções**, simulando:
+Ao longo do tempo (`listing_tracking` + `price_history`):
 
-- novos imóveis
-- imóveis vendidos
-- reduções de preço
-- anúncios removidos
+- ⏱️ **Dias no mercado** por anúncio e mediana por cidade/bairro
+- 🐌 Anúncios **encalhados** e bairros mais lentos
+- ✂️ **% de anúncios com redução** e corte médio acumulado
+- 📈 Série de preço de cada anúncio
 
-Assim, cada execução não simplesmente recria os mesmos dados.
+> **Atenção:** os dias contam a partir do **início do monitoramento**, não da publicação real
+> (a maioria dos portais não expõe essa data). Quanto mais tempo o monitor roda, mais confiável.
+
+No modo `demo`, o mercado **evolui entre execuções** (novos, vendidos, reduções), então cada
+execução não recria os mesmos dados.
+
+### Monitor contínuo
+
+```bash
+# várias cidades, uma rodada por hora (Ctrl+C para parar)
+python main.py monitor --cities sao-paulo,curitiba --interval 60
+
+# uma rodada só (bom para cron)
+python main.py monitor --cities sao-paulo --once
+```
+
+Com Docker: `docker compose --profile monitor up -d monitor`.
+
+### 🔔 Notificações
+
+O monitor te avisa sem você abrir o painel: **um resumo por execução**, não uma mensagem por alerta.
+Configure no `.env` (canal sem configuração fica desligado):
+
+```env
+NOTIFY_WEBHOOK_URL=https://hooks.slack.com/services/...   # Slack, Discord, n8n, Zapier...
+TELEGRAM_BOT_TOKEN=...
+TELEGRAM_CHAT_ID=...
+SMTP_HOST=smtp.exemplo.com
+SMTP_FROM=monitor@exemplo.com
+NOTIFY_EMAIL_TO=voce@exemplo.com
+NOTIFY_MIN_SEVERITY=info                  # info | warning | critical
+NOTIFY_CATEGORIES=opportunity,listing_price_drop   # vazio = todas
+```
+
+Teste com `python main.py notify-test`. Falhas de envio nunca derrubam o pipeline, e tokens são
+mascarados nos logs. Apenas alertas **globais** são enviados; alertas pessoais (buscas salvas)
+continuam restritos ao usuário.
+
+---
+
+## 📥 Dados reais
+
+O scraping ao vivo é *best-effort* (sites mudam o HTML e bloqueiam robôs). O caminho confiável é
+**importar um arquivo seu** (exportação de portal, planilha, serviço de dados):
+
+```bash
+python main.py import examples/listings_example.csv --dry-run   # só valida e mostra o mapeamento
+python main.py import meus_imoveis.csv --city sao-paulo
+```
+
+- Formatos: CSV/TSV (separador detectado), JSON e JSONL.
+- Colunas em **português ou inglês** (`preço/valor/price`, `área/m2/area`, `quartos/rooms`,
+  `bairro`, `cidade`, `link/url`, `código/id`...), valores como `R$ 1.250.000,00` ou `85 m²`.
+- Obrigatórios: **preço e área** válidos. O resto é opcional.
+- Rodar o import de novo com o arquivo atualizado gera novos/retirados/reduções, usando o `código`
+  (ou a URL) como identidade do anúncio.
+
+> Se `--source live` falhar, o pipeline **avisa** (`source_used = demo-fallback`) e, se já houver
+> dados reais da cidade, **não os substitui** por dados sintéticos.
 
 ---
 
@@ -227,9 +166,14 @@ A API é construída com **FastAPI** e possui documentação automática atravé
 | `POST` | `/investment` | Análise de investimento |
 | `GET` | `/investment/opportunities` | Ranking por yield |
 | `GET` | `/opportunities` | Imóveis abaixo do valor justo |
+| `GET` | `/opportunities/export.csv` | Oportunidades em CSV (Excel) |
+| `GET` | `/monitor/recent` | Novos, retirados e reduções na janela |
+| `GET` | `/market/velocity` | Dias no mercado, taxa de reduções, bairros lentos |
+| `GET` | `/listings/price-history` | Série de preço de um anúncio |
 | `GET` | `/alerts` | Alertas |
 | `GET` | `/history/{city}` | Histórico |
-| `POST` | `/pipeline/run` | Executa o pipeline |
+| `POST` | `/pipeline/run` | Executa o pipeline (`demo`/`live`) |
+| `POST` | `/notifications/test` | Testa os canais de notificação |
 | `POST` | `/auth/register` | Cria uma conta |
 | `POST` | `/auth/login` | Login |
 | `GET` | `/auth/me` | Usuário autenticado |
@@ -371,6 +315,24 @@ python main.py run --source live
 python main.py scrape
 ```
 
+### Importar dados reais
+
+```bash
+python main.py import meus_imoveis.csv
+```
+
+### Monitor contínuo
+
+```bash
+python main.py monitor --cities sao-paulo,curitiba --interval 60
+```
+
+### Oportunidades no terminal
+
+```bash
+python main.py opportunities --top 15 --min-score 50
+```
+
 ### Dashboard
 
 ```bash
@@ -396,7 +358,7 @@ real-estate-monitor/
 │   ├── data_ingestion/
 │   ├── data_processing/
 │   ├── data_storage/
-│   ├── alerts/
+│   ├── alerts/          # alertas + notificações
 │   ├── auth/
 │   ├── orchestration/
 │   ├── api/
@@ -456,6 +418,15 @@ Para autenticação JWT:
 ```env
 SECRET_KEY=troque-por-uma-chave-aleatoria-forte
 ```
+
+Para produção:
+
+```env
+APP_ENV=production
+```
+
+Com `APP_ENV=production`, a API **recusa iniciar** se a `SECRET_KEY` for a padrão ou tiver menos
+de 32 caracteres. Gere uma com `python -c "import secrets; print(secrets.token_hex(32))"`.
 
 > ⚠️ Nunca publique chaves, tokens ou credenciais reais no repositório.
 
