@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from src.logging_setup import logger
+from src.utils.time import utcnow
 
 # Coordenadas aproximadas (lat, lon) do centro de cada cidade suportada
 CITY_COORDS: Dict[str, Dict] = {
@@ -142,7 +143,7 @@ def generate_synthetic_listings(
         price = round(price_per_m2 * area, -2)  # arredonda pra centena
 
         bathrooms = max(1, rooms - rng.integers(0, 2))
-        scraped_at = datetime.utcnow() - timedelta(days=int(rng.integers(0, 30)))
+        scraped_at = utcnow() - timedelta(days=int(rng.integers(0, 30)))
 
         # pequena dispersão geográfica ao redor do centro da cidade
         lat = city_info["lat"] + rng.normal(0, 0.03)
