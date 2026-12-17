@@ -37,6 +37,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from config.settings import settings
 from src.auth.security import hash_password, verify_password
 from src.logging_setup import logger
+from src.utils.time import utcnow
 
 Base = declarative_base()
 
@@ -60,8 +61,8 @@ class PropertyListing(Base):
     longitude = Column(Float)
     url = Column(String(500))
     scraped_at = Column(DateTime)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class MarketSnapshot(Base):
@@ -81,7 +82,7 @@ class MarketSnapshot(Base):
     avg_price_per_m2 = Column(Float)
     avg_area = Column(Float)
     listing_count = Column(Integer)
-    captured_at = Column(DateTime, default=datetime.utcnow, index=True)
+    captured_at = Column(DateTime, default=utcnow, index=True)
 
 
 class Alert(Base):
@@ -97,7 +98,7 @@ class Alert(Base):
     message = Column(Text)
     value = Column(Float, nullable=True)
     is_read = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
     # Nulo = alerta global de mercado (visível para todos). Preenchido =
     # alerta pessoal, gerado a partir de uma `SavedSearch` do usuário.
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
@@ -114,7 +115,7 @@ class User(Base):
     hashed_password = Column(String(255), nullable=False)
     full_name = Column(String(255), nullable=True)
     is_active = Column(Boolean, default=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
 
 class Favorite(Base):
@@ -143,7 +144,7 @@ class Favorite(Base):
     neighborhood = Column(String(100), nullable=True)
     url = Column(String(500), nullable=True)
     note = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
 
 class SavedSearch(Base):
@@ -168,7 +169,49 @@ class SavedSearch(Base):
     min_rooms = Column(Integer, nullable=True)
     is_active = Column(Boolean, default=True)
     last_match_count = Column(Integer, default=0)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class ListingTrack(Base):
+    """Uma linha por anúncio *ao longo do tempo* (sobrevive à substituição de
+    `property_listings` a cada coleta). Base de dias no mercado, histórico de
+    reduções e taxa de saída."""
+
+    __tablename__ = "listing_tracking"
+
+    id = Column(Integer, primary_key=True)
+    key = Column(String(300), unique=True, index=True, nullable=False)
+    source = Column(String(50), nullable=True)
+    source_id = Column(String(100), nullable=True)
+    city = Column(String(100), index=True, nullable=True)
+    neighborhood = Column(String(100), nullable=True)
+    address = Column(String(500), nullable=True)
+    url = Column(String(500), nullable=True)
+    area = Column(Float, nullable=True)
+    rooms = Column(Integer, nullable=True)
+    first_seen = Column(DateTime, default=utcnow, index=True)
+    last_seen = Column(DateTime, default=utcnow)
+    removed_at = Column(DateTime, nullable=True)
+    status = Column(String(10), default="active", index=True)  # active | removed
+    initial_price = Column(Float, nullable=True)
+    last_price = Column(Float, nullable=True)
+    previous_price = Column(Float, nullable=True)
+    min_price = Column(Float, nullable=True)
+    last_price_change_at = Column(DateTime, nullable=True)
+    price_changes = Column(Integer, default=0)
+    times_seen = Column(Integer, default=1)
+    relistings = Column(Integer, default=0)
+
+
+class PricePoint(Base):
+    """Ponto da série de preço de um anúncio (gravado só quando o preço muda)."""
+
+    __tablename__ = "price_history"
+
+    id = Column(Integer, primary_key=True)
+    key = Column(String(300), index=True, nullable=False)
+    price = Column(Float, nullable=False)
+    observed_at = Column(DateTime, default=utcnow, index=True)
 
 
 class DatabaseManager:
@@ -192,21 +235,21 @@ class DatabaseManager:
         try:
             for _, row in df.iterrows():
                 listing = PropertyListing(
-                    source=row.get("source", ""),
-                    source_id=str(row.get("source_id", "")),
+                    source=_str_or_none(row.get("source")) or "",
+                    source_id=_str_or_none(row.get("source_id")) or "",
                     price=_safe_float(row.get("price")),
                     area=_safe_float(row.get("area")),
                     rooms=_safe_int(row.get("rooms")),
                     bedrooms=_safe_int(row.get("bedrooms")),
                     bathrooms=_safe_int(row.get("bathrooms")),
-                    address=row.get("address"),
-                    city=row.get("city"),
-                    state=row.get("state"),
-                    neighborhood=row.get("neighborhood"),
+                    address=_str_or_none(row.get("address")),
+                    city=_str_or_none(row.get("city")),
+                    state=_str_or_none(row.get("state")),
+                    neighborhood=_str_or_none(row.get("neighborhood")),
                     latitude=_safe_float(row.get("latitude")),
                     longitude=_safe_float(row.get("longitude")),
-                    url=row.get("url"),
-                    scraped_at=row.get("scraped_at") or datetime.utcnow(),
+                    url=_str_or_none(row.get("url")),
+                    scraped_at=row.get("scraped_at") or utcnow(),
                 )
                 session.add(listing)
                 count += 1
@@ -276,7 +319,7 @@ class DatabaseManager:
         session = self.Session()
         count = 0
         try:
-            now = datetime.utcnow()
+            now = utcnow()
             group_cols = [c for c in ["city", "neighborhood"] if c in df.columns]
             if not group_cols:
                 return 0
@@ -368,7 +411,7 @@ class DatabaseManager:
                         value=_safe_float(a.get("value")),
                         user_id=a.get("user_id"),
                         saved_search_id=a.get("saved_search_id"),
-                        created_at=datetime.utcnow(),
+                        created_at=utcnow(),
                     )
                 )
             session.commit()
@@ -578,6 +621,144 @@ class DatabaseManager:
             session.commit()
         return bool(deleted)
 
+    # -------------------- Histórico por anúncio (tracking) --------------------
+    def record_observations(
+        self,
+        df: pd.DataFrame,
+        observed_at: Optional[datetime] = None,
+        cities: Optional[Iterable[str]] = None,
+    ) -> Dict[str, int]:
+        """Registra a coleta atual no histórico por anúncio.
+
+        - anúncio novo -> cria a linha (`first_seen`) e o 1º ponto de preço;
+        - anúncio já conhecido -> atualiza `last_seen`; se o preço mudou, grava
+          um novo ponto e conta a alteração; se estava como `removed`, volta a
+          `active` (`relistings` += 1);
+        - anúncio `active` de uma das `cities` coletadas que não apareceu agora
+          -> `removed` (vendido/retirado).
+
+        `cities` delimita o que pode ser marcado como removido (rodar uma cidade
+        nunca remove anúncios de outra). Padrão: as cidades presentes em `df`.
+        Retorna contagens: new, updated, price_changes, removed, reactivated.
+        """
+        from src.data_processing.lifecycle import listing_key  # evita import circular
+
+        counts = {"new": 0, "updated": 0, "price_changes": 0, "removed": 0, "reactivated": 0}
+        if df is None or df.empty:
+            return counts
+
+        now = observed_at or utcnow()
+        data = df.reset_index(drop=True).copy()
+        data["_key"] = listing_key(data)
+        data = data[data["_key"].notna()].drop_duplicates("_key")
+        if data.empty:
+            return counts
+
+        if cities is None:
+            cities = data["city"].dropna().unique().tolist() if "city" in data.columns else []
+        scope = [c for c in cities if c]
+        seen = set(data["_key"].astype(str))
+
+        with self.Session() as session:
+            existing: Dict[str, ListingTrack] = {}
+            keys = list(seen)
+            for i in range(0, len(keys), 500):
+                chunk = keys[i : i + 500]
+                for t in session.query(ListingTrack).filter(ListingTrack.key.in_(chunk)):
+                    existing[t.key] = t
+
+            for _, row in data.iterrows():
+                key = str(row["_key"])
+                price = _safe_float(row.get("price"))
+                track = existing.get(key)
+                if track is None:
+                    track = ListingTrack(
+                        key=key,
+                        source=_str_or_none(row.get("source")),
+                        source_id=_str_or_none(row.get("source_id")),
+                        city=_str_or_none(row.get("city")),
+                        neighborhood=_str_or_none(row.get("neighborhood")),
+                        address=_str_or_none(row.get("address")),
+                        url=_str_or_none(row.get("url")),
+                        area=_safe_float(row.get("area")),
+                        rooms=_safe_int(row.get("rooms")),
+                        first_seen=now,
+                        last_seen=now,
+                        status="active",
+                        initial_price=price,
+                        last_price=price,
+                        min_price=price,
+                    )
+                    session.add(track)
+                    if price is not None:
+                        session.add(PricePoint(key=key, price=price, observed_at=now))
+                    counts["new"] += 1
+                    continue
+
+                counts["updated"] += 1
+                track.last_seen = now
+                track.times_seen = (track.times_seen or 0) + 1
+                if track.status == "removed":
+                    track.status = "active"
+                    track.removed_at = None
+                    track.relistings = (track.relistings or 0) + 1
+                    counts["reactivated"] += 1
+                for field, value in (
+                    ("neighborhood", _str_or_none(row.get("neighborhood"))),
+                    ("url", _str_or_none(row.get("url"))),
+                    ("area", _safe_float(row.get("area"))),
+                ):
+                    if value is not None:
+                        setattr(track, field, value)
+                if price is not None and (
+                    track.last_price is None or abs(price - track.last_price) > 0.5
+                ):
+                    track.previous_price = track.last_price
+                    track.last_price = price
+                    track.min_price = price if track.min_price is None else min(track.min_price, price)
+                    track.price_changes = (track.price_changes or 0) + 1
+                    track.last_price_change_at = now
+                    session.add(PricePoint(key=key, price=price, observed_at=now))
+                    counts["price_changes"] += 1
+
+            if scope:
+                gone = (
+                    session.query(ListingTrack)
+                    .filter(ListingTrack.status == "active", ListingTrack.city.in_(scope))
+                    .all()
+                )
+                for t in gone:
+                    if t.key not in seen:
+                        t.status = "removed"
+                        t.removed_at = now
+                        counts["removed"] += 1
+
+            session.commit()
+        logger.info(f"Histórico por anúncio atualizado: {counts}")
+        return counts
+
+    def get_tracking(
+        self, city: Optional[str] = None, status: Optional[str] = None
+    ) -> pd.DataFrame:
+        """Linhas de acompanhamento (uma por anúncio já visto), com filtros opcionais."""
+        with self.Session() as session:
+            query = session.query(ListingTrack)
+            if city:
+                query = query.filter(ListingTrack.city.ilike(f"%{city}%"))
+            if status:
+                query = query.filter(ListingTrack.status == status)
+            return pd.read_sql(query.statement, self.engine)
+
+    def get_price_history(self, key: str) -> pd.DataFrame:
+        """Série de preço de um anúncio (ordem cronológica)."""
+        with self.Session() as session:
+            query = (
+                session.query(PricePoint)
+                .filter(PricePoint.key == key)
+                .order_by(PricePoint.observed_at)
+            )
+            return pd.read_sql(query.statement, self.engine)
+
     def get_statistics(self) -> Dict:
         """Estatísticas agregadas via SQL, direto no engine configurado."""
         with self.engine.connect() as conn:
@@ -627,3 +808,15 @@ def _safe_int(value) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _str_or_none(value) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return text or None
