@@ -30,6 +30,14 @@ from src.data_processing.analytics import RealEstateAnalytics
 from src.data_processing.cleaner import DataCleaner
 from src.data_processing.investment import InvestmentAnalyzer
 from src.data_processing.ml_models import PricePredictionModel
+from src.data_processing.opportunities import OpportunityFinder
+from src.data_processing.serialization import df_to_safe_csv
+from src.data_processing.tracking import (
+    add_days_on_market,
+    market_velocity,
+    neighborhood_velocity,
+    recent_changes,
+)
 from src.data_storage.database import DatabaseManager
 from src.logging_setup import logger
 from src.orchestration.pipeline import run_pipeline
@@ -273,6 +281,29 @@ def load_saved_searches(user_id: int) -> pd.DataFrame:
         return DatabaseManager().get_saved_searches(user_id=user_id)
     except Exception as exc:  # noqa: BLE001
         logger.error(f"Erro ao carregar buscas salvas: {exc}")
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=3600, show_spinner="Estimando valor justo dos anúncios...")
+def load_opportunities() -> pd.DataFrame:
+    """Pontua todos os anúncios (valor justo out-of-fold + score). Custa um treino
+    de ML, por isso o cache de 1h."""
+    try:
+        raw = DatabaseManager().get_listings()
+        if raw.empty:
+            return pd.DataFrame()
+        return OpportunityFinder().score_all(DataCleaner().clean_listings(raw))
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"Erro ao calcular oportunidades: {exc}")
+        return pd.DataFrame()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_tracking() -> pd.DataFrame:
+    try:
+        return DatabaseManager().get_tracking()
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"Erro ao carregar histórico por anúncio: {exc}")
         return pd.DataFrame()
 
 
@@ -1011,6 +1042,172 @@ class RealEstateDashboard:
                 unsafe_allow_html=True,
             )
 
+    # -------------------- Oportunidades --------------------
+    def render_opportunities(self, filtered_df: pd.DataFrame):
+        st.subheader("Oportunidades: baratos para o que valem")
+        st.caption(
+            "O valor justo vem de um modelo que nunca viu o próprio anúncio (previsão "
+            "out-of-fold). Descontos muito grandes ficam marcados para **verificação**: "
+            "costumam ser erro de preço, anúncio desatualizado ou golpe, não pechincha."
+        )
+        scored = load_opportunities()
+        if scored.empty:
+            st.info("Sem dados suficientes para estimar o valor justo.")
+            return
+
+        cities = set(filtered_df["city"].dropna()) if not filtered_df.empty else set()
+        view = scored[scored["city"].isin(cities)] if cities else scored
+        c1, c2, c3 = st.columns([2, 1, 1])
+        with c1:
+            min_score = st.slider("Score mínimo", 0, 100, 40, key="opp_min_score")
+        with c2:
+            include_review = st.checkbox("Incluir 'verificar'", value=False, key="opp_review")
+        with c3:
+            top_n = st.number_input("Mostrar", 5, 200, 25, step=5, key="opp_top")
+
+        view = view[(view["discount_pct"] >= 5.0) & (view["score"] >= min_score)]
+        if not include_review:
+            view = view[~view["needs_review"]]
+        view = view.sort_values("score", ascending=False)
+
+        if view.empty:
+            st.info("Nenhuma oportunidade com esses filtros. Reduza o score mínimo.")
+            return
+
+        k1, k2, k3 = st.columns(3)
+        with k1:
+            self._kpi_card("Oportunidades", f"{len(view)}")
+        with k2:
+            self._kpi_card("Melhor score", f"{view['score'].max():.0f}")
+        with k3:
+            self._kpi_card("Desconto médio", f"{view['discount_pct'].mean():.0f}%")
+        st.write("")
+
+        shown = view.head(int(top_n))[
+            ["score", "neighborhood", "city", "price", "fair_value", "discount_pct",
+             "area", "rooms", "net_yield_annual_pct", "needs_review", "reason", "url"]
+        ]
+        st.dataframe(
+            shown,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.0f"),
+                "neighborhood": st.column_config.TextColumn("Bairro"),
+                "city": st.column_config.TextColumn("Cidade"),
+                "price": st.column_config.NumberColumn("Preço", format="R$ %.0f"),
+                "fair_value": st.column_config.NumberColumn("Valor justo", format="R$ %.0f"),
+                "discount_pct": st.column_config.NumberColumn("Desconto", format="%.0f%%"),
+                "area": st.column_config.NumberColumn("Área", format="%.0f m²"),
+                "rooms": st.column_config.NumberColumn("Quartos", format="%d"),
+                "net_yield_annual_pct": st.column_config.NumberColumn("Yield líq.", format="%.1f%%"),
+                "needs_review": st.column_config.CheckboxColumn("Verificar"),
+                "reason": st.column_config.TextColumn("Motivo", width="large"),
+                "url": st.column_config.LinkColumn("Anúncio", display_text="abrir"),
+            },
+        )
+        st.download_button(
+            "Baixar CSV", data=df_to_safe_csv(view.head(int(top_n))),
+            file_name="oportunidades.csv", mime="text/csv",
+        )
+
+    # -------------------- Monitor (histórico por anúncio) --------------------
+    def render_monitor(self):
+        st.subheader("Monitor: o que mudou no mercado")
+        track = load_tracking()
+        if track.empty:
+            st.info(
+                "Ainda não há histórico por anúncio. Rode o pipeline (ou `python main.py monitor`) "
+                "ao menos duas vezes para ver novos anúncios, saídas e reduções de preço."
+            )
+            return
+
+        v = market_velocity(track)
+        k1, k2, k3, k4, k5 = st.columns(5)
+        with k1:
+            self._kpi_card("Ativos", f"{v['active']}")
+        with k2:
+            self._kpi_card("Saíram do ar", f"{v['removed']}")
+        with k3:
+            dom = v["median_dom_active"]
+            self._kpi_card("Dias no mercado (mediana)", f"{dom:.1f}" if dom is not None else "—")
+        with k4:
+            cut = v["price_cut_share_pct"]
+            self._kpi_card("Com redução de preço", f"{cut:.0f}%" if cut is not None else "—")
+        with k5:
+            ttr = v["median_days_to_removal"]
+            self._kpi_card("Dias até sair (mediana)", f"{ttr:.1f}" if ttr is not None else "—")
+        st.caption(
+            "Os dias contam a partir do **início do monitoramento**, não da data real de publicação "
+            "do anúncio. Quanto mais tempo o monitor roda, mais confiável fica."
+        )
+
+        window = st.select_slider("Janela", options=[1, 7, 14, 30, 90], value=7, key="mon_window",
+                                  format_func=lambda d: f"{d} dia(s)")
+        changes = recent_changes(track, days=window)
+        t_drops, t_new, t_removed = st.tabs(
+            [f"Reduções de preço ({len(changes['price_drops'])})",
+             f"Novos ({len(changes['new'])})",
+             f"Saíram do ar ({len(changes['removed'])})"]
+        )
+        money = st.column_config.NumberColumn(format="R$ %.0f")
+        link = st.column_config.LinkColumn("Anúncio", display_text="abrir")
+        with t_drops:
+            if changes["price_drops"].empty:
+                st.caption("Nenhuma redução relevante (≥ 3%) na janela.")
+            else:
+                st.dataframe(
+                    changes["price_drops"][["neighborhood", "city", "previous_price", "last_price", "change_pct", "url"]],
+                    hide_index=True, use_container_width=True,
+                    column_config={"previous_price": st.column_config.NumberColumn("Antes", format="R$ %.0f"),
+                                   "last_price": st.column_config.NumberColumn("Agora", format="R$ %.0f"),
+                                   "change_pct": st.column_config.NumberColumn("Variação", format="%.1f%%"),
+                                   "neighborhood": "Bairro", "city": "Cidade", "url": link},
+                )
+        with t_new:
+            if changes["new"].empty:
+                st.caption("Nenhum anúncio novo na janela (a primeira coleta de cada cidade não conta).")
+            else:
+                st.dataframe(
+                    changes["new"][["neighborhood", "city", "last_price", "area", "rooms", "url"]],
+                    hide_index=True, use_container_width=True,
+                    column_config={"last_price": st.column_config.NumberColumn("Preço", format="R$ %.0f"),
+                                   "area": st.column_config.NumberColumn("Área", format="%.0f m²"),
+                                   "neighborhood": "Bairro", "city": "Cidade", "rooms": "Quartos", "url": link},
+                )
+        with t_removed:
+            if changes["removed"].empty:
+                st.caption("Nenhum anúncio saiu do ar na janela.")
+            else:
+                st.dataframe(
+                    changes["removed"][["neighborhood", "city", "last_price", "area", "removed_at"]],
+                    hide_index=True, use_container_width=True,
+                    column_config={"last_price": st.column_config.NumberColumn("Último preço", format="R$ %.0f"),
+                                   "area": st.column_config.NumberColumn("Área", format="%.0f m²"),
+                                   "removed_at": st.column_config.DatetimeColumn("Saiu em", format="DD/MM/YYYY HH:mm"),
+                                   "neighborhood": "Bairro", "city": "Cidade"},
+                )
+
+        st.markdown("---")
+        left, right = st.columns(2)
+        with left:
+            active = add_days_on_market(track)
+            active = active[active["status"] == "active"]
+            if not active.empty:
+                fig = px.histogram(active, x="days_on_market", nbins=20,
+                                   title="Dias no mercado (anúncios ativos)",
+                                   labels={"days_on_market": "Dias no mercado"})
+                st.plotly_chart(_themed(fig, height=340), use_container_width=True)
+        with right:
+            nv = neighborhood_velocity(track).head(12)
+            if not nv.empty and nv["median_dom_active"].notna().any():
+                fig = px.bar(nv.sort_values("median_dom_active"), x="median_dom_active", y="neighborhood",
+                             orientation="h", title="Bairros mais lentos (dias no mercado, mediana)",
+                             labels={"median_dom_active": "Dias", "neighborhood": ""})
+                st.plotly_chart(_themed(fig, height=340), use_container_width=True)
+            else:
+                st.caption("Poucos anúncios por bairro para comparar.")
+
     # -------------------- Runner --------------------
     def run(self):
         self.render_header()
@@ -1025,8 +1222,10 @@ class RealEstateDashboard:
             )
             return
 
-        tab_overview, tab_map, tab_analytics, tab_ml, tab_invest, tab_history, tab_account = st.tabs(
-            ["Overview", "Mapa", "Análise", "Previsão", "Investimento", "Histórico", "Conta"]
+        (tab_overview, tab_map, tab_analytics, tab_ml, tab_invest, tab_opps, tab_monitor,
+         tab_history, tab_account) = st.tabs(
+            ["Overview", "Mapa", "Análise", "Previsão", "Investimento", "Oportunidades",
+             "Monitor", "Histórico", "Conta"]
         )
 
         with tab_overview:
@@ -1047,6 +1246,12 @@ class RealEstateDashboard:
 
         with tab_invest:
             self.render_investment(filtered_df)
+
+        with tab_opps:
+            self.render_opportunities(filtered_df)
+
+        with tab_monitor:
+            self.render_monitor()
 
         with tab_history:
             self.render_history_and_alerts()
