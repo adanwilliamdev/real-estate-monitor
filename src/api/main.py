@@ -13,15 +13,17 @@ Rodar com:
 Docs interativas automáticas em /docs (Swagger) e /redoc.
 """
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 import pandas as pd
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field
 
-from config.settings import settings
+from config.settings import settings, validate_security
+from src.alerts.notifier import Notifier
 from src.auth.security import create_access_token, decode_access_token
 from src.data_ingestion.demo_data import VALID_CITIES
 from src.data_processing.analytics import RealEstateAnalytics
@@ -29,17 +31,24 @@ from src.data_processing.cleaner import DataCleaner
 from src.data_processing.investment import InvestmentAnalyzer
 from src.data_processing.ml_models import PricePredictionModel
 from src.data_processing.opportunities import OpportunityFinder
-from src.data_processing.serialization import df_to_records
+from src.data_processing.serialization import df_to_records, df_to_safe_csv
+from src.data_processing.tracking import market_velocity, neighborhood_velocity, recent_changes
 from src.data_storage.database import DatabaseManager
 from src.logging_setup import logger
 from src.orchestration.pipeline import run_pipeline
+from src.utils.time import utcnow
 
 app = FastAPI(
     title="Real Estate Monitor API",
     description="API para consulta de anúncios, estatísticas, previsão de preços "
     "e análise de investimento imobiliário.",
-    version="1.0.0",
+    version="2.0.0",
 )
+
+# Em APP_ENV=production, recusa iniciar com a SECRET_KEY padrão; nos demais
+# ambientes apenas avisa no log.
+for _problem in validate_security():
+    logger.warning(f"Configuração insegura: {_problem}")
 
 app.add_middleware(
     CORSMiddleware,
@@ -140,7 +149,9 @@ class InvestmentRequest(BaseModel):
 
 class PipelineRunRequest(BaseModel):
     city: str = "sao-paulo"
-    source: str = "demo"
+    # "file" não é exposto na API de propósito: aceitaria um caminho de arquivo
+    # do servidor vindo do cliente. Importe arquivos pelo CLI (`main.py import`).
+    source: Literal["demo", "live"] = "demo"
     n_listings: int = Field(300, gt=0, le=5000)
 
 
@@ -193,7 +204,9 @@ def root():
         "docs": "/docs",
         "endpoints": [
             "/health", "/listings", "/stats", "/cities", "/predict", "/investment",
-            "/investment/opportunities", "/opportunities", "/alerts", "/history/{city}", "/pipeline/run",
+            "/investment/opportunities", "/opportunities", "/opportunities/export.csv",
+            "/monitor/recent", "/market/velocity", "/listings/price-history",
+            "/alerts", "/history/{city}", "/pipeline/run", "/notifications/test",
             "/auth/register", "/auth/login", "/auth/me",
             "/favorites", "/saved-searches",
         ],
@@ -212,7 +225,7 @@ def health():
     return {
         "status": "ok" if db_ok else "degraded",
         "database": "ok" if db_ok else "unreachable",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": utcnow().isoformat(),
     }
 
 
@@ -410,7 +423,96 @@ def trigger_pipeline(req: PipelineRunRequest):
         "model": result.get("model", {}),
         "listing_events": result.get("listing_events", {}),
         "top_opportunities": result.get("opportunities", [])[:5],
+        "source_used": result.get("source_used"),
+        "tracking": result.get("tracking", {}),
+        "velocity": result.get("velocity", {}),
+        "notifications": result.get("notifications", {}),
     }
+
+
+# -------------------- Monitoramento (histórico por anúncio) --------------------
+@app.get("/monitor/recent", tags=["monitor"])
+def monitor_recent(
+    days: float = Query(7, gt=0, le=365, description="Janela, em dias"),
+    city: Optional[str] = None,
+    limit: int = Query(50, ge=1, le=500),
+):
+    """Novos anúncios, anúncios que saíram do ar e reduções de preço na janela.
+
+    "Novos" só aparece quando o monitoramento já existia antes da janela (senão a
+    primeira coleta inteira seria listada como novidade).
+    """
+    track = DatabaseManager().get_tracking(city=city)
+    if track.empty:
+        raise HTTPException(status_code=404, detail="Sem histórico ainda. Rode o pipeline.")
+    changes = recent_changes(track, days=days)
+    return {
+        "days": days,
+        "counts": {k: int(len(v)) for k, v in changes.items()},
+        **{k: df_to_records(v.head(limit)) for k, v in changes.items()},
+    }
+
+
+@app.get("/market/velocity", tags=["monitor"])
+def get_market_velocity(city: Optional[str] = None, stale_days: float = Query(90, gt=0)):
+    """Velocidade do mercado: dias no mercado, tempo até sair do ar, taxa de reduções.
+
+    Os dias contam a partir do início do monitoramento, não da publicação real.
+    """
+    track = DatabaseManager().get_tracking()
+    if track.empty:
+        raise HTTPException(status_code=404, detail="Sem histórico ainda. Rode o pipeline.")
+    scoped = track[track["city"].fillna("").str.contains(city, case=False, regex=False)] if city else track
+    return {
+        "summary": market_velocity(track, city=city, stale_days=stale_days),
+        "neighborhoods": df_to_records(neighborhood_velocity(scoped).head(30)),
+    }
+
+
+@app.get("/listings/price-history", tags=["monitor"])
+def listing_price_history(key: str = Query(..., description="Chave do anúncio (`source|source_id`)")):
+    """Série de preço de um anúncio (um ponto por mudança)."""
+    hist = DatabaseManager().get_price_history(key)
+    if hist.empty:
+        raise HTTPException(status_code=404, detail="Anúncio sem histórico.")
+    return df_to_records(hist)
+
+
+@app.get("/opportunities/export.csv", tags=["investimento"])
+def export_opportunities(
+    city: Optional[str] = None,
+    min_score: float = Query(0, ge=0, le=100),
+    include_review: bool = False,
+    top_n: int = Query(200, ge=1, le=2000),
+):
+    """Oportunidades em CSV (abre direto no Excel). Por padrão exclui `needs_review`."""
+    df = _get_clean_df()
+    if df.empty:
+        raise HTTPException(status_code=404, detail="Sem dados. Rode o pipeline primeiro.")
+    ranked = _scored_market(df)
+    ranked = ranked[(ranked["discount_pct"] >= 5.0) & (ranked["score"] >= min_score)]
+    if city:
+        ranked = ranked[ranked["city"].str.contains(city, case=False, na=False)]
+    if not include_review:
+        ranked = ranked[~ranked["needs_review"]]
+    ranked = ranked.sort_values("score", ascending=False).head(top_n)
+    return Response(
+        content=df_to_safe_csv(ranked),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="oportunidades.csv"'},
+    )
+
+
+@app.post("/notifications/test", tags=["pipeline"], dependencies=[Depends(require_pipeline_api_key)])
+def notifications_test():
+    """Envia uma mensagem de teste pelos canais configurados (webhook/Telegram/e-mail)."""
+    notifier = Notifier.from_settings()
+    if not notifier.enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="Nenhum canal configurado (NOTIFY_WEBHOOK_URL, TELEGRAM_*, SMTP_*).",
+        )
+    return {"channels": notifier.channels, "results": notifier.send_text("✅ Teste do Real Estate Monitor.")}
 
 
 # -------------------- Favoritos --------------------
