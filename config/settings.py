@@ -94,10 +94,55 @@ class Settings:
     JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
     ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440"))
 
+    # --- Notificações (opcional): o monitor avisa você, sem abrir o painel ---
+    # Qualquer combinação de canais pode ser usada; canal sem configuração fica desligado.
+    # Webhook genérico (Slack "Incoming Webhook", Discord, n8n, Zapier, Make...).
+    NOTIFY_WEBHOOK_URL: str = os.getenv("NOTIFY_WEBHOOK_URL", "")
+    TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
+    SMTP_HOST: str = os.getenv("SMTP_HOST", "")
+    SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
+    SMTP_USER: str = os.getenv("SMTP_USER", "")
+    SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
+    SMTP_FROM: str = os.getenv("SMTP_FROM", "")
+    NOTIFY_EMAIL_TO: str = os.getenv("NOTIFY_EMAIL_TO", "")
+    # Severidade mínima (info | warning | critical) e categorias (vazio = todas,
+    # ex: NOTIFY_CATEGORIES=opportunity,listing_price_drop).
+    NOTIFY_MIN_SEVERITY: str = os.getenv("NOTIFY_MIN_SEVERITY", "info")
+    NOTIFY_CATEGORIES: str = os.getenv("NOTIFY_CATEGORIES", "")
+
+    # --- Ambiente ---
+    # APP_ENV=production recusa iniciar a API com a SECRET_KEY padrão.
+    APP_ENV: str = os.getenv("APP_ENV", "development")
+
     @classmethod
     def ensure_directories(cls) -> None:
         for directory in (cls.RAW_DATA_DIR, cls.PROCESSED_DATA_DIR, cls.CACHE_DIR, cls.LOG_DIR):
             directory.mkdir(parents=True, exist_ok=True)
+
+
+DEFAULT_SECRET_KEY = "dev-secret-key-troque-em-producao"
+
+
+def validate_security(cfg: "Settings" = None) -> list:
+    """Avisos de configuração insegura. Em `APP_ENV=production`, a SECRET_KEY
+    padrão (ou curta demais) é um erro fatal: qualquer pessoa poderia forjar JWTs."""
+    cfg = cfg or settings
+    problems = []
+    if cfg.SECRET_KEY == DEFAULT_SECRET_KEY:
+        problems.append("SECRET_KEY está com o valor padrão público.")
+    elif len(cfg.SECRET_KEY) < 32:
+        problems.append("SECRET_KEY tem menos de 32 caracteres.")
+    if cfg.CORS_ORIGINS == ["*"] and cfg.APP_ENV.lower() == "production":
+        problems.append("CORS_ORIGINS=* em produção.")
+    if cfg.APP_ENV.lower() == "production" and any(
+        "SECRET_KEY" in p for p in problems
+    ):
+        raise RuntimeError(
+            "Configuração insegura em produção: " + " ".join(problems)
+            + " Gere uma chave: python -c \"import secrets; print(secrets.token_hex(32))\""
+        )
+    return problems
 
 
 settings = Settings()
