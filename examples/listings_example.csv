@@ -1,0 +1,11 @@
+codigo;valor;area;quartos;banheiros;bairro;cidade;endereco;link
+A001;R$ 780.000,00;72 m²;2 quartos;2;Pinheiros;São Paulo;Rua dos Pinheiros, 100;https://exemplo.com/imovel/A001
+A002;R$ 1.150.000;95 m²;3 quartos;2;Moema;São Paulo;Av. Ibirapuera, 2000;https://exemplo.com/imovel/A002
+A003;R$ 560.000;58 m²;2 quartos;1;Tatuapé;São Paulo;Rua Tuiuti, 450;https://exemplo.com/imovel/A003
+A004;R$ 430.000;48 m²;1 quarto;1;Mooca;São Paulo;Rua da Mooca, 880;https://exemplo.com/imovel/A004
+A005;R$ 920.000;85 m²;3 quartos;2;Vila Mariana;São Paulo;Rua Domingos de Morais, 300;https://exemplo.com/imovel/A005
+A006;R$ 640.000;66 m²;2 quartos;2;Pinheiros;São Paulo;Rua Teodoro Sampaio, 700;https://exemplo.com/imovel/A006
+A007;R$ 1.320.000;110 m²;3 quartos;3;Moema;São Paulo;Rua Gaivota, 150;https://exemplo.com/imovel/A007
+A008;R$ 510.000;60 m²;2 quartos;1;Tatuapé;São Paulo;Rua Itapura, 90;https://exemplo.com/imovel/A008
+A009;R$ 395.000;45 m²;1 quarto;1;Mooca;São Paulo;Rua Taquari, 520;https://exemplo.com/imovel/A009
+A010;R$ 870.000;80 m²;3 quartos;2;Vila Mariana;São Paulo;Rua Joaquim Távora, 600;https://exemplo.com/imovel/A010
